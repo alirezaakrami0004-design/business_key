@@ -230,17 +230,35 @@ def news():
     unique.sort(key=lambda x: x.get('published', ''), reverse=True)
     return jsonify({'items': unique[:40], 'updated_at': datetime.now(timezone.utc).isoformat(), 'configured_sources': len(NEWS_FEEDS), 'errors': errors})
 
+ECONOMIC_CACHE = {'at': 0, 'payload': None}
+
 @app.get('/api/economic-indicators')
 def economic_indicators():
     if not ECONOMIC_DATA_URL:
-        return jsonify({'available': False, 'message': 'منبع داده شاخص‌های اقتصادی تنظیم نشده است؛ برای جلوگیری از نمایش اعداد ساختگی، شاخصی نمایش داده نمی‌شود.'})
+        return jsonify({'available': False, 'message': 'منبع داده اقتصادی تنظیم نشده است.'}), 503
+    now = time.time()
+    if ECONOMIC_CACHE['payload'] is not None and now - ECONOMIC_CACHE['at'] < 300:
+        return jsonify(ECONOMIC_CACHE['payload'])
     try:
-        r = requests.get(ECONOMIC_DATA_URL, timeout=REQUEST_TIMEOUT)
+        r = requests.get(ECONOMIC_DATA_URL, timeout=REQUEST_TIMEOUT, headers={'User-Agent': 'BusinessKey/1.0'})
         r.raise_for_status()
-        data = r.json()
-        return jsonify({'available': True, 'source_url': ECONOMIC_DATA_URL, 'fetched_at': datetime.now(timezone.utc).isoformat(), 'data': data})
-    except Exception as exc:
-        return jsonify({'available': False, 'message': 'دریافت داده شاخص‌های اقتصادی ناموفق بود.', 'detail': str(exc)}), 502
+        payload = r.json()
+        rows = payload.get('data') if isinstance(payload, dict) else None
+        if not isinstance(rows, list):
+            raise ValueError('ساختار داده منبع معتبر نیست.')
+        wanted = {'USD_IRR_FREE', 'EUR_IRR_FREE', 'GOLD_18K_IRR', 'COIN_EMAMI_IRR', 'USDT_IRR'}
+        selected = [item for item in rows if isinstance(item, dict) and item.get('symbol') in wanted]
+        meta = payload.get('meta') if isinstance(payload.get('meta'), dict) else {}
+        result = {
+            'available': bool(selected), 'source_url': ECONOMIC_DATA_URL,
+            'source_name': 'Iran Market Data', 'fetched_at': datetime.now(timezone.utc).isoformat(),
+            'published_at': meta.get('published_at'), 'unit': meta.get('unit', 'toman'),
+            'data': selected, 'message': None if selected else 'شاخص منتخب در پاسخ منبع موجود نیست.'
+        }
+        ECONOMIC_CACHE.update({'at': now, 'payload': result})
+        return jsonify(result)
+    except (requests.RequestException, ValueError, TypeError) as exc:
+        return jsonify({'available': False, 'message': 'دریافت داده بازار ناموفق بود؛ کمی بعد دوباره تلاش کنید.', 'detail': str(exc)[:300]}), 502
 
 if __name__ == '__main__':
     app.run(host=os.getenv('HOST', '127.0.0.1'), port=int(os.getenv('PORT', '8000')), debug=False)
